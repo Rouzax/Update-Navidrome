@@ -476,7 +476,7 @@ function Get-LatestRelease {
             break
         }
         catch {
-            $statusCode = $_.Exception.Response.StatusCode.value__
+            $statusCode = if ($_.Exception.Response) { $_.Exception.Response.StatusCode.value__ } else { 'N/A' }
             Write-UpdateLog "GitHub API attempt $attempt/$maxRetries failed (HTTP $statusCode): $_" -Level WARN
 
             if ($attempt -lt $maxRetries) {
@@ -565,7 +565,7 @@ function Get-LatestFFmpegRelease {
         $release = Invoke-RestMethod -Uri $Script:FFmpegReleasesUrl -Headers $headers -TimeoutSec 30
     }
     catch {
-        $statusCode = $_.Exception.Response.StatusCode.value__
+        $statusCode = if ($_.Exception.Response) { $_.Exception.Response.StatusCode.value__ } else { 'N/A' }
         Write-UpdateLog "FFmpeg GitHub API failed (HTTP $statusCode): $_" -Level WARN
         return $null
     }
@@ -1172,7 +1172,6 @@ function Invoke-NavidromeUpdate {
         }
 
         # Step 2: Pre-flight checks
-        Write-UpdateLog '-- Pre-flight checks --'
         if (-not (Test-PreFlightChecks)) {
             $exitCode = [ExitCode]::PreFlightFailed
             return [int]$exitCode
@@ -1221,7 +1220,7 @@ function Invoke-NavidromeUpdate {
                     Write-UpdateLog 'No installed FFmpeg date detected, will update FFmpeg'
                     $updateFFmpeg = $true
                 }
-                elseif ($latestFFmpegRelease.PublishedDate -gt $installedFFmpegDate) {
+                elseif ([int]$latestFFmpegRelease.PublishedDate -gt [int]$installedFFmpegDate) {
                     Write-UpdateLog "FFmpeg update available: $installedFFmpegDate -> $($latestFFmpegRelease.PublishedDate)"
                     $updateFFmpeg = $true
                 }
@@ -1298,14 +1297,12 @@ function Invoke-NavidromeUpdate {
             }
         }
 
-        # Step 12: Install FFmpeg
+        # Step 12: Install FFmpeg (non-fatal: warn and continue if it fails)
         if ($updateFFmpeg) {
             Write-UpdateLog '-- Installing FFmpeg --'
             if (-not (Install-FFmpegUpdate -ZipPath $ffmpegDownload.ZipPath)) {
-                Write-UpdateLog 'FFmpeg installation failed, initiating rollback' -Level ERROR
-                $null = Restore-FromBackup -BackupDir $backupDir
-                $exitCode = [ExitCode]::RollbackPerformed
-                return [int]$exitCode
+                Write-UpdateLog 'FFmpeg installation failed, continuing with Navidrome update only' -Level WARN
+                $updateFFmpeg = $false
             }
         }
 
