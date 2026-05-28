@@ -1150,4 +1150,267 @@ function Test-NavidromeHealth {
 #endregion Health Check
 
 #region Main
+function Invoke-NavidromeUpdate {
+    Initialize-Logging
+
+    $startTime = Get-Date
+    Write-UpdateLog '======================================================'
+    Write-UpdateLog "Navidrome Auto-Updater starting"
+    Write-UpdateLog "Host: $env:COMPUTERNAME  User: $env:USERNAME  PID: $PID"
+    Write-UpdateLog '======================================================'
+
+    $exitCode      = [ExitCode]::Success
+    $backupDir     = $null
+    $navTempDir    = $null
+    $ffmpegTempDir = $null
+
+    try {
+        # Step 1: Acquire lock
+        if (-not (Enter-UpdateLock)) {
+            $exitCode = [ExitCode]::ConcurrentRun
+            return [int]$exitCode
+        }
+
+        # Step 2: Pre-flight checks
+        Write-UpdateLog '-- Pre-flight checks --'
+        if (-not (Test-PreFlightChecks)) {
+            $exitCode = [ExitCode]::PreFlightFailed
+            return [int]$exitCode
+        }
+
+        # Step 3: Navidrome version check
+        Write-UpdateLog '-- Navidrome version check --'
+        $installedVersion = Get-InstalledVersion
+        $latestRelease    = Get-LatestRelease
+        if (-not $latestRelease) {
+            Write-UpdateLog 'Could not determine latest Navidrome release' -Level ERROR
+            $exitCode = [ExitCode]::PreFlightFailed
+            return [int]$exitCode
+        }
+
+        $updateNavidrome = $false
+        if ($Force) {
+            Write-UpdateLog "-Force specified, skipping version comparison"
+            $updateNavidrome = $true
+        }
+        elseif (-not $installedVersion) {
+            Write-UpdateLog 'No installed version detected, will update'
+            $updateNavidrome = $true
+        }
+        elseif (Compare-SemanticVersion -Installed $installedVersion -Latest $latestRelease.Version) {
+            Write-UpdateLog "Update available: $installedVersion -> $($latestRelease.Version)"
+            $updateNavidrome = $true
+        }
+        else {
+            Write-UpdateLog "Navidrome is already up to date (installed: $installedVersion, latest: $($latestRelease.Version))"
+        }
+
+        # Step 4: FFmpeg version check (only relevant when Navidrome is being updated, or -Force/-ForceFFmpeg)
+        Write-UpdateLog '-- FFmpeg version check --'
+        $updateFFmpeg = $false
+        if ($updateNavidrome -or $Force -or $ForceFFmpeg) {
+            $installedFFmpegDate = Get-InstalledFFmpegDate
+            $latestFFmpegRelease = Get-LatestFFmpegRelease
+
+            if ($latestFFmpegRelease) {
+                if ($ForceFFmpeg) {
+                    Write-UpdateLog "-ForceFFmpeg specified, skipping FFmpeg date comparison"
+                    $updateFFmpeg = $true
+                }
+                elseif (-not $installedFFmpegDate) {
+                    Write-UpdateLog 'No installed FFmpeg date detected, will update FFmpeg'
+                    $updateFFmpeg = $true
+                }
+                elseif ($latestFFmpegRelease.PublishedDate -gt $installedFFmpegDate) {
+                    Write-UpdateLog "FFmpeg update available: $installedFFmpegDate -> $($latestFFmpegRelease.PublishedDate)"
+                    $updateFFmpeg = $true
+                }
+                else {
+                    Write-UpdateLog "FFmpeg is already up to date (installed: $installedFFmpegDate, latest: $($latestFFmpegRelease.PublishedDate))"
+                }
+            }
+            else {
+                Write-UpdateLog 'Could not determine latest FFmpeg release, skipping FFmpeg update' -Level WARN
+            }
+        }
+
+        # Step 5: Early exit if nothing to do
+        if (-not $updateNavidrome -and -not $updateFFmpeg) {
+            Write-UpdateLog 'Nothing to update. Exiting.'
+            $exitCode = [ExitCode]::AlreadyUpToDate
+            return [int]$exitCode
+        }
+
+        # Step 6: Download Navidrome ZIP
+        $navDownload = $null
+        if ($updateNavidrome) {
+            Write-UpdateLog '-- Downloading Navidrome --'
+            $navDownload = Get-NavidromeZip -Release $latestRelease
+            if (-not $navDownload) {
+                $exitCode = [ExitCode]::DownloadFailed
+                return [int]$exitCode
+            }
+            $navTempDir = $navDownload.TempDir
+        }
+
+        # Step 7: Download FFmpeg ZIP (failure is non-fatal)
+        $ffmpegDownload = $null
+        if ($updateFFmpeg) {
+            Write-UpdateLog '-- Downloading FFmpeg --'
+            $ffmpegDownload = Get-FFmpegZip -Release $latestFFmpegRelease
+            if (-not $ffmpegDownload) {
+                Write-UpdateLog 'FFmpeg download failed, continuing without FFmpeg update' -Level WARN
+                $updateFFmpeg = $false
+            }
+            else {
+                $ffmpegTempDir = $ffmpegDownload.TempDir
+            }
+        }
+
+        # Step 8: Backup
+        Write-UpdateLog '-- Creating backup --'
+        $backupDir = New-InstallationBackup
+        if (-not $backupDir) {
+            Write-UpdateLog 'Backup failed, aborting update' -Level ERROR
+            $exitCode = [ExitCode]::PreFlightFailed
+            return [int]$exitCode
+        }
+
+        # Step 9: Stop service
+        Write-UpdateLog '-- Stopping Navidrome service --'
+        if (-not (Stop-NavidromeService)) {
+            $exitCode = [ExitCode]::ServiceStopFailed
+            return [int]$exitCode
+        }
+
+        # Step 10: Wait for file handle release
+        Write-UpdateLog 'Waiting 3 seconds for file handle release...'
+        Start-Sleep -Seconds 3
+
+        # Step 11: Install Navidrome
+        if ($updateNavidrome) {
+            Write-UpdateLog '-- Installing Navidrome --'
+            if (-not (Install-NavidromeUpdate -ZipPath $navDownload.ZipPath)) {
+                Write-UpdateLog 'Navidrome installation failed, initiating rollback' -Level ERROR
+                $null = Restore-FromBackup -BackupDir $backupDir
+                $exitCode = [ExitCode]::RollbackPerformed
+                return [int]$exitCode
+            }
+        }
+
+        # Step 12: Install FFmpeg
+        if ($updateFFmpeg) {
+            Write-UpdateLog '-- Installing FFmpeg --'
+            if (-not (Install-FFmpegUpdate -ZipPath $ffmpegDownload.ZipPath)) {
+                Write-UpdateLog 'FFmpeg installation failed, initiating rollback' -Level ERROR
+                $null = Restore-FromBackup -BackupDir $backupDir
+                $exitCode = [ExitCode]::RollbackPerformed
+                return [int]$exitCode
+            }
+        }
+
+        # Step 13: Start service
+        Write-UpdateLog '-- Starting Navidrome service --'
+        if (-not (Start-NavidromeService)) {
+            Write-UpdateLog 'Service failed to start, initiating rollback' -Level ERROR
+            $null = Restore-FromBackup -BackupDir $backupDir
+            $exitCode = [ExitCode]::RollbackPerformed
+            return [int]$exitCode
+        }
+
+        # Step 14: Health check
+        Write-UpdateLog '-- Health check --'
+        if (-not (Test-NavidromeHealth)) {
+            Write-UpdateLog 'Health check failed, initiating rollback' -Level ERROR
+            $null = Restore-FromBackup -BackupDir $backupDir
+            $exitCode = [ExitCode]::RollbackPerformed
+            return [int]$exitCode
+        }
+
+        # Step 15: Verify new version and build summary
+        $newVersion = Get-InstalledVersion
+        $duration   = [math]::Round(((Get-Date) - $startTime).TotalSeconds)
+
+        $summaryParts = @()
+        if ($updateNavidrome) {
+            $from = if ($installedVersion) { $installedVersion } else { 'unknown' }
+            $summaryParts += "Navidrome: $from -> $($latestRelease.Version)"
+        }
+        if ($updateFFmpeg) {
+            $fromDate = if ($installedFFmpegDate) { $installedFFmpegDate } else { 'unknown' }
+            $summaryParts += "FFmpeg: $fromDate -> $($latestFFmpegRelease.PublishedDate)"
+        }
+        $summary = $summaryParts -join '; '
+
+        Write-UpdateLog "Update complete. $summary. Duration: ${duration}s" -Level SUCCESS
+
+        # Step 16: Success notification
+        $notifMessage = $summary
+        if ($duration) {
+            $notifMessage += " (completed in ${duration}s)"
+        }
+        $releaseNotesUrl = "https://github.com/navidrome/navidrome/releases/tag/$($latestRelease.Tag)"
+
+        Send-PushoverNotification `
+            -Type    'Success' `
+            -Title   "Navidrome updated on $env:COMPUTERNAME" `
+            -Message $notifMessage `
+            -Url     $releaseNotesUrl `
+            -UrlTitle 'Release notes'
+
+        $exitCode = [ExitCode]::Success
+        return [int]$exitCode
+    }
+    catch {
+        Write-UpdateLog "Unhandled exception: $_" -Level ERROR
+        Write-UpdateLog "Stack trace: $($_.ScriptStackTrace)" -Level ERROR
+
+        $exitCode = [ExitCode]::UnhandledError
+
+        if ($backupDir -and (Test-Path $backupDir)) {
+            Write-UpdateLog 'Attempting emergency rollback...' -Level WARN
+            if (Restore-FromBackup -BackupDir $backupDir) {
+                $exitCode = [ExitCode]::RollbackPerformed
+            }
+        }
+
+        return [int]$exitCode
+    }
+    finally {
+        # Clean up temp directories
+        foreach ($tempDir in @($navTempDir, $ffmpegTempDir)) {
+            if ($tempDir -and (Test-Path $tempDir)) {
+                Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+                Write-UpdateLog "Removed temp directory: $tempDir"
+            }
+        }
+
+        # Release lock
+        Exit-UpdateLock
+
+        # Send failure/rollback notification
+        $codeInt = [int]$exitCode
+        if ($codeInt -eq [int][ExitCode]::RollbackPerformed) {
+            Send-PushoverNotification `
+                -Type    'Rollback' `
+                -Title   "Navidrome rollback performed on $env:COMPUTERNAME" `
+                -Message "Update failed and was rolled back. Check logs for details."
+        }
+        elseif ($codeInt -ne [int][ExitCode]::Success -and $codeInt -ne [int][ExitCode]::AlreadyUpToDate) {
+            Send-PushoverNotification `
+                -Type    'Failed' `
+                -Title   "Navidrome update failed on $env:COMPUTERNAME" `
+                -Message "Update failed with exit code $codeInt. Check logs for details."
+        }
+
+        $duration = [math]::Round(((Get-Date) - $startTime).TotalSeconds)
+        Write-UpdateLog "Exit code: $exitCode ($codeInt)"
+        Write-UpdateLog '======================================================'
+        Write-UpdateLog "Navidrome Auto-Updater finished (duration: ${duration}s)"
+        Write-UpdateLog '======================================================'
+    }
+}
 #endregion Main
+
+$result = Invoke-NavidromeUpdate | Select-Object -Last 1
+exit $result
