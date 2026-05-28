@@ -1334,7 +1334,8 @@ function Invoke-NavidromeUpdate {
         $summaryParts = @()
         if ($updateNavidrome) {
             $from = if ($installedVersion) { $installedVersion } else { 'unknown' }
-            $summaryParts += "Navidrome: $from -> $($latestRelease.Version)"
+            $to = if ($newVersion) { $newVersion } else { $latestRelease.Version }
+            $summaryParts += "Navidrome: $from -> $to"
         }
         if ($updateFFmpeg) {
             $fromDate = if ($installedFFmpegDate) { $installedFFmpegDate } else { 'unknown' }
