@@ -188,33 +188,965 @@ enum ExitCode {
 }
 
 #region Logging
+function Initialize-Logging {
+    if (-not (Test-Path $LogDirectory)) {
+        New-Item -Path $LogDirectory -ItemType Directory -Force | Out-Null
+    }
+
+    $timestamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+    $Script:LogFile = Join-Path $LogDirectory "NavidromeUpdate_$timestamp.log"
+
+    Get-ChildItem -Path $LogDirectory -Filter '*.log' -File |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -Skip $MaxLogFiles |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+}
+
+function Write-UpdateLog {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Message,
+
+        [ValidateSet('INFO', 'WARN', 'ERROR', 'SUCCESS')]
+        [string]$Level = 'INFO'
+    )
+
+    $timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff'
+    $entry = "[$timestamp] [$Level] $Message"
+
+    Add-Content -Path $Script:LogFile -Value $entry -Encoding UTF8
+
+    switch ($Level) {
+        'ERROR'   { Write-Error   $Message -ErrorAction Continue }
+        'WARN'    { Write-Warning $Message }
+        'SUCCESS' { Write-Information $entry -InformationAction Continue }
+        default   { Write-Verbose $entry }
+    }
+}
 #endregion Logging
 
 #region Pushover Notifications
+function Send-PushoverNotification {
+    param(
+        [Parameter(Mandatory)]
+        [ValidateSet('Success', 'Rollback', 'Failed', 'Info')]
+        [string]$Type,
+
+        [Parameter(Mandatory)]
+        [string]$Title,
+
+        [Parameter(Mandatory)]
+        [string]$Message,
+
+        [string]$Url,
+        [string]$UrlTitle
+    )
+
+    if (-not $PushoverUserKey -or -not $PushoverApiToken) {
+        return
+    }
+
+    $priorityMap = @{
+        'Success'  = 0
+        'Info'     = -1
+        'Rollback' = 1
+        'Failed'   = 1
+    }
+
+    $soundMap = @{
+        'Success'  = 'none'
+        'Info'     = 'none'
+        'Rollback' = 'none'
+        'Failed'   = 'none'
+    }
+
+    $body = @{
+        token    = $PushoverApiToken
+        user     = $PushoverUserKey
+        title    = $Title
+        message  = $Message
+        html     = 1
+        priority = $priorityMap[$Type]
+        sound    = $soundMap[$Type]
+    }
+
+    if ($PushoverDevice) {
+        $body['device'] = $PushoverDevice
+    }
+
+    if ($Url) {
+        $body['url'] = $Url
+        if ($UrlTitle) {
+            $body['url_title'] = $UrlTitle
+        }
+    }
+
+    try {
+        $null = Invoke-RestMethod -Uri 'https://api.pushover.net/1/messages.json' `
+            -Method Post -Body $body -TimeoutSec 15 -ErrorAction Stop
+        Write-UpdateLog "Pushover notification sent: $Type" -Level INFO
+    }
+    catch {
+        Write-UpdateLog "Pushover notification failed: $_" -Level WARN
+    }
+}
 #endregion Pushover Notifications
 
 #region Lock File
+function Enter-UpdateLock {
+    $lockDir = Split-Path $Script:LockFile -Parent
+    if (-not (Test-Path $lockDir)) {
+        New-Item -Path $lockDir -ItemType Directory -Force | Out-Null
+    }
+
+    if (Test-Path $Script:LockFile) {
+        $lockContent = Get-Content $Script:LockFile -Raw -ErrorAction SilentlyContinue
+        $lockAge = (Get-Date) - (Get-Item $Script:LockFile).LastWriteTime
+
+        if ($lockAge.TotalMinutes -gt 30) {
+            Write-UpdateLog "Removing stale lock file (age: $($lockAge.TotalMinutes.ToString('F0')) min, PID: $lockContent)" -Level WARN
+            Remove-Item $Script:LockFile -Force
+        }
+        else {
+            Write-UpdateLog "Another update is already running (lock age: $($lockAge.TotalMinutes.ToString('F1')) min, PID: $lockContent)" -Level ERROR
+            return $false
+        }
+    }
+
+    try {
+        $stream = [System.IO.File]::Open($Script:LockFile, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        try {
+            $writer = [System.IO.StreamWriter]::new($stream)
+            $writer.Write($PID)
+            $writer.Flush()
+        }
+        finally {
+            if ($writer) { $writer.Dispose() }
+            $stream.Dispose()
+        }
+        Write-UpdateLog "Acquired update lock (PID: $PID)"
+        return $true
+    }
+    catch [System.IO.IOException] {
+        Write-UpdateLog "Another update acquired the lock before us (race condition avoided)" -Level ERROR
+        return $false
+    }
+}
+
+function Exit-UpdateLock {
+    if (Test-Path $Script:LockFile) {
+        Remove-Item $Script:LockFile -Force -ErrorAction SilentlyContinue
+        Write-UpdateLog 'Released update lock'
+    }
+}
 #endregion Lock File
 
 #region Pre-Flight Checks
+function Test-PreFlightChecks {
+    Write-UpdateLog '-- Pre-flight checks --'
+
+    $service = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if (-not $service) {
+        Write-UpdateLog "Service '$ServiceName' not found. Available Navidrome-like services: $(
+            (Get-Service | Where-Object Name -like '*navidrome*').Name -join ', '
+        )" -Level ERROR
+        return $false
+    }
+    Write-UpdateLog "Service '$ServiceName' found (Status: $($service.Status))"
+
+    if (-not (Test-Path $InstallPath)) {
+        Write-UpdateLog "Install path not found: $InstallPath" -Level ERROR
+        return $false
+    }
+    $navidromeExe = Join-Path $InstallPath 'navidrome.exe'
+    if (-not (Test-Path $navidromeExe)) {
+        Write-UpdateLog "navidrome.exe not found in $InstallPath" -Level ERROR
+        return $false
+    }
+    Write-UpdateLog "Install path verified: $InstallPath"
+
+    if (-not (Test-Path $DataFolder)) {
+        Write-UpdateLog "Data folder not found: $DataFolder" -Level ERROR
+        return $false
+    }
+    $dbPath = Join-Path $DataFolder 'navidrome.db'
+    if (-not (Test-Path $dbPath)) {
+        Write-UpdateLog "navidrome.db not found in $DataFolder" -Level ERROR
+        return $false
+    }
+    Write-UpdateLog "Data folder verified: $DataFolder"
+
+    $systemDrive = $env:SystemDrive
+    $disk = Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID='$systemDrive'" -ErrorAction SilentlyContinue
+    if (-not $disk) {
+        Write-UpdateLog "Could not query disk space for $systemDrive" -Level ERROR
+        return $false
+    }
+    $freeSpaceGB = [math]::Round($disk.FreeSpace / 1GB, 2)
+    if ($freeSpaceGB -lt $Script:MinDiskSpaceGB) {
+        Write-UpdateLog "Insufficient disk space on ${systemDrive}: ${freeSpaceGB}GB free, need ${Script:MinDiskSpaceGB}GB" -Level ERROR
+        return $false
+    }
+    Write-UpdateLog "Disk space OK: ${freeSpaceGB}GB free on $systemDrive"
+
+    foreach ($hostname in @('api.github.com', 'github.com')) {
+        try {
+            $null = [System.Net.Dns]::GetHostAddresses($hostname)
+            Write-UpdateLog "DNS resolution for $hostname OK"
+        }
+        catch {
+            Write-UpdateLog "Cannot resolve $hostname -- no internet? Error: $_" -Level ERROR
+            return $false
+        }
+    }
+
+    return $true
+}
 #endregion Pre-Flight Checks
 
 #region Version Detection
+function Compare-SemanticVersion {
+    param(
+        [string]$Installed,
+        [string]$Latest
+    )
+
+    $cleanPattern = '^v?(?<ver>\d+\.\d+\.\d+(\.\d+)?)'
+
+    $instMatch   = [regex]::Match($Installed, $cleanPattern)
+    $latestMatch = [regex]::Match($Latest, $cleanPattern)
+
+    if (-not $instMatch.Success -or -not $latestMatch.Success) {
+        Write-UpdateLog "Could not parse version numbers, falling back to string comparison (installed='$Installed', latest='$Latest')" -Level WARN
+        return $Installed -ne $Latest
+    }
+
+    try {
+        $instVer   = [version]$instMatch.Groups['ver'].Value
+        $latestVer = [version]$latestMatch.Groups['ver'].Value
+        return $latestVer -gt $instVer
+    }
+    catch {
+        Write-UpdateLog "Version cast failed: $_ - falling back to string comparison" -Level WARN
+        return $Installed -ne $Latest
+    }
+}
+
+function Get-InstalledVersion {
+    $exePath = Join-Path $InstallPath 'navidrome.exe'
+    if (-not (Test-Path $exePath)) {
+        Write-UpdateLog 'navidrome.exe not found, cannot determine installed version' -Level WARN
+        return $null
+    }
+
+    try {
+        $output = & $exePath --version 2>&1
+        $versionLine = ($output | Out-String).Trim()
+        Write-UpdateLog "navidrome --version output: $versionLine"
+
+        if ($versionLine -match 'v?(\d+\.\d+\.\d+)') {
+            $version = $Matches[1]
+            Write-UpdateLog "Installed Navidrome version: $version"
+            return $version
+        }
+
+        Write-UpdateLog "Could not parse version from output: $versionLine" -Level WARN
+        return $null
+    }
+    catch {
+        Write-UpdateLog "Failed to run navidrome.exe --version: $_" -Level WARN
+        return $null
+    }
+}
+
+function Get-LatestRelease {
+    Write-UpdateLog 'Querying GitHub releases API (navidrome/navidrome)...'
+
+    $headers = @{
+        'Accept'     = 'application/vnd.github+json'
+        'User-Agent' = $Script:UserAgent
+    }
+
+    $maxRetries = 3
+    $release = $null
+
+    for ($attempt = 1; $attempt -le $maxRetries; $attempt++) {
+        try {
+            $release = Invoke-RestMethod -Uri $Script:GitHubApiUrl -Headers $headers -TimeoutSec 30
+            break
+        }
+        catch {
+            $statusCode = $_.Exception.Response.StatusCode.value__
+            Write-UpdateLog "GitHub API attempt $attempt/$maxRetries failed (HTTP $statusCode): $_" -Level WARN
+
+            if ($attempt -lt $maxRetries) {
+                $backoff = $attempt * 5
+                Write-UpdateLog "Retrying in ${backoff}s..."
+                Start-Sleep -Seconds $backoff
+            }
+        }
+    }
+
+    if (-not $release) {
+        Write-UpdateLog 'Failed to query GitHub releases API after all retries' -Level ERROR
+        return $null
+    }
+
+    $latestVersion = $release.tag_name -replace '^v', ''
+
+    $zipAsset = $release.assets | Where-Object { $_.name -like '*windows_amd64.zip' } | Select-Object -First 1
+    if (-not $zipAsset) {
+        Write-UpdateLog "No windows_amd64.zip asset found in release $($release.tag_name)" -Level ERROR
+        return $null
+    }
+
+    $checksumsAsset = $release.assets | Where-Object { $_.name -like '*checksums*' } | Select-Object -First 1
+    $checksumsUrl = if ($checksumsAsset) { $checksumsAsset.browser_download_url } else { $null }
+
+    if (-not $checksumsUrl) {
+        Write-UpdateLog 'No checksums file found in release assets' -Level WARN
+    }
+
+    $result = [PSCustomObject]@{
+        Version      = $latestVersion
+        Tag          = $release.tag_name
+        DownloadUrl  = $zipAsset.browser_download_url
+        ZipName      = $zipAsset.name
+        ChecksumsUrl = $checksumsUrl
+        PublishedAt  = $release.published_at
+    }
+
+    Write-UpdateLog "Latest release: v$($result.Version) published $($result.PublishedAt)"
+    Write-UpdateLog "Download URL: $($result.DownloadUrl)"
+
+    return $result
+}
+
+function Get-InstalledFFmpegDate {
+    $exePath = Join-Path $InstallPath 'ffmpeg.exe'
+    if (-not (Test-Path $exePath)) {
+        Write-UpdateLog 'ffmpeg.exe not found, cannot determine installed version' -Level WARN
+        return $null
+    }
+
+    try {
+        $output = & $exePath -version 2>&1 | Out-String
+
+        if ($output -match '--extra-version=(\d{8})') {
+            $buildDate = $Matches[1]
+            Write-UpdateLog "Installed FFmpeg build date (from --extra-version): $buildDate"
+            return $buildDate
+        }
+
+        if ($output -match 'ffmpeg version\s+\S+-(\d{8})') {
+            $buildDate = $Matches[1]
+            Write-UpdateLog "Installed FFmpeg build date (from version string): $buildDate"
+            return $buildDate
+        }
+
+        Write-UpdateLog "Could not parse FFmpeg build date from output" -Level WARN
+        return $null
+    }
+    catch {
+        Write-UpdateLog "Failed to run ffmpeg.exe -version: $_" -Level WARN
+        return $null
+    }
+}
+
+function Get-LatestFFmpegRelease {
+    Write-UpdateLog 'Querying GitHub releases API (BtbN/FFmpeg-Builds)...'
+
+    $headers = @{
+        'Accept'     = 'application/vnd.github+json'
+        'User-Agent' = $Script:UserAgent
+    }
+
+    try {
+        $release = Invoke-RestMethod -Uri $Script:FFmpegReleasesUrl -Headers $headers -TimeoutSec 30
+    }
+    catch {
+        $statusCode = $_.Exception.Response.StatusCode.value__
+        Write-UpdateLog "FFmpeg GitHub API failed (HTTP $statusCode): $_" -Level WARN
+        return $null
+    }
+
+    $publishedDate = ([datetime]$release.published_at).ToString('yyyyMMdd')
+
+    $downloadUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$($Script:FFmpegZipName)"
+
+    $result = [PSCustomObject]@{
+        PublishedDate = $publishedDate
+        DownloadUrl   = $downloadUrl
+        ZipName       = $Script:FFmpegZipName
+    }
+
+    Write-UpdateLog "Latest FFmpeg build date: $publishedDate"
+    Write-UpdateLog "Download URL: $($result.DownloadUrl)"
+
+    return $result
+}
 #endregion Version Detection
 
 #region Download & Verify
+function Test-ZipHeader {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Path,
+
+        [double]$MinSizeMB = 1
+    )
+
+    if (-not (Test-Path $Path)) {
+        Write-UpdateLog "File not found: $Path" -Level ERROR
+        return $false
+    }
+
+    $sizeMB = [math]::Round((Get-Item $Path).Length / 1MB, 1)
+    if ($sizeMB -lt $MinSizeMB) {
+        Write-UpdateLog "File is suspiciously small: ${sizeMB}MB (expected >${MinSizeMB}MB)" -Level ERROR
+        return $false
+    }
+
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        try {
+            $header = New-Object byte[] 4
+            $bytesRead = $stream.Read($header, 0, 4)
+            if ($bytesRead -lt 4 -or $header[0] -ne 0x50 -or $header[1] -ne 0x4B) {
+                Write-UpdateLog 'File does not have a valid ZIP header (PK signature missing)' -Level ERROR
+                return $false
+            }
+        }
+        finally {
+            $stream.Close()
+            $stream.Dispose()
+        }
+    }
+    catch {
+        Write-UpdateLog "Could not validate ZIP header: $_" -Level WARN
+        return $false
+    }
+
+    Write-UpdateLog "ZIP header validated, size: ${sizeMB}MB"
+    return $true
+}
+
+function Invoke-DownloadWithRetry {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Url,
+
+        [Parameter(Mandatory)]
+        [string]$OutFile,
+
+        [int]$MaxRetries = 3
+    )
+
+    for ($attempt = 1; $attempt -le $MaxRetries; $attempt++) {
+        try {
+            Write-UpdateLog "Download attempt $attempt/$MaxRetries: $Url"
+            $webRequestParams = @{
+                Uri             = $Url
+                OutFile         = $OutFile
+                UseBasicParsing = $true
+                TimeoutSec      = 300
+                Headers         = @{ 'User-Agent' = $Script:UserAgent }
+                ErrorAction     = 'Stop'
+            }
+            Invoke-WebRequest @webRequestParams
+            return $true
+        }
+        catch {
+            Write-UpdateLog "Download attempt $attempt/$MaxRetries failed: $_" -Level WARN
+
+            if ($attempt -eq $MaxRetries) {
+                Write-UpdateLog 'Falling back to BITS transfer...' -Level WARN
+                try {
+                    Start-BitsTransfer -Source $Url -Destination $OutFile -ErrorAction Stop
+                    return $true
+                }
+                catch {
+                    Write-UpdateLog "BITS transfer also failed: $_" -Level ERROR
+                }
+            }
+            else {
+                Start-Sleep -Seconds ($attempt * 5)
+            }
+        }
+    }
+
+    return $false
+}
+
+function Get-NavidromeZip {
+    param(
+        [Parameter(Mandatory)]
+        [PSCustomObject]$Release
+    )
+
+    $tempDir = Join-Path $env:TEMP "NavidromeUpdate_$(Get-Date -Format 'yyyyMMddHHmmss')"
+    New-Item -Path $tempDir -ItemType Directory -Force | Out-Null
+
+    $zipPath = Join-Path $tempDir $Release.ZipName
+
+    Write-UpdateLog "Downloading $($Release.ZipName) to $tempDir..."
+
+    if (-not (Invoke-DownloadWithRetry -Url $Release.DownloadUrl -OutFile $zipPath)) {
+        Write-UpdateLog 'All download attempts failed for Navidrome ZIP' -Level ERROR
+        Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+        return $null
+    }
+
+    if (-not (Test-ZipHeader -Path $zipPath -MinSizeMB $Script:MinNavidromeSizeMB)) {
+        Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+        return $null
+    }
+
+    if ($Release.ChecksumsUrl) {
+        $checksumsPath = Join-Path $tempDir 'checksums.txt'
+        Write-UpdateLog 'Downloading checksums file...'
+
+        if (Invoke-DownloadWithRetry -Url $Release.ChecksumsUrl -OutFile $checksumsPath) {
+            $checksumLines = Get-Content $checksumsPath
+            $expectedLine = $checksumLines | Where-Object { $_ -like "*$($Release.ZipName)*" } | Select-Object -First 1
+
+            if ($expectedLine) {
+                $expectedHash = ($expectedLine -split '\s+')[0]
+                $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash
+
+                if ($actualHash -ne $expectedHash) {
+                    Write-UpdateLog "SHA256 MISMATCH: expected=$expectedHash actual=$actualHash" -Level ERROR
+                    Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+                    return $null
+                }
+                Write-UpdateLog "SHA256 checksum verified: $actualHash"
+            }
+            else {
+                Write-UpdateLog "Could not find checksum entry for $($Release.ZipName) in checksums file" -Level WARN
+            }
+        }
+        else {
+            Write-UpdateLog 'Could not download checksums file, skipping verification' -Level WARN
+        }
+    }
+    else {
+        Write-UpdateLog 'No checksums URL available, skipping SHA256 verification' -Level WARN
+    }
+
+    return [PSCustomObject]@{
+        ZipPath = $zipPath
+        TempDir = $tempDir
+    }
+}
+
+function Get-FFmpegZip {
+    param(
+        [Parameter(Mandatory)]
+        [PSCustomObject]$Release
+    )
+
+    $tempDir = Join-Path $env:TEMP "FFmpegUpdate_$(Get-Date -Format 'yyyyMMddHHmmss')"
+    New-Item -Path $tempDir -ItemType Directory -Force | Out-Null
+
+    $zipPath = Join-Path $tempDir $Release.ZipName
+
+    Write-UpdateLog "Downloading $($Release.ZipName) to $tempDir..."
+
+    if (-not (Invoke-DownloadWithRetry -Url $Release.DownloadUrl -OutFile $zipPath)) {
+        Write-UpdateLog 'All download attempts failed for FFmpeg ZIP' -Level ERROR
+        Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+        return $null
+    }
+
+    if (-not (Test-ZipHeader -Path $zipPath -MinSizeMB $Script:MinFFmpegSizeMB)) {
+        Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+        return $null
+    }
+
+    return [PSCustomObject]@{
+        ZipPath = $zipPath
+        TempDir = $tempDir
+    }
+}
 #endregion Download & Verify
 
 #region Service Management
+function Stop-NavidromeService {
+    $service = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if (-not $service -or $service.Status -eq 'Stopped') {
+        Write-UpdateLog 'Service is already stopped'
+        return $true
+    }
+
+    Write-UpdateLog "Stopping service '$ServiceName' (current status: $($service.Status))..."
+
+    try {
+        Stop-Service -Name $ServiceName -Force -ErrorAction Stop
+        $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds($ServiceStopTimeoutSeconds))
+        Write-UpdateLog 'Service stopped gracefully' -Level SUCCESS
+        return $true
+    }
+    catch {
+        Write-UpdateLog "Graceful stop failed: $_" -Level WARN
+    }
+
+    Write-UpdateLog 'Attempting forceful process termination...' -Level WARN
+
+    try {
+        $escapedName = $ServiceName.Replace("'", "''")
+        $serviceWmi = Get-CimInstance -ClassName Win32_Service -Filter "Name='$escapedName'" -ErrorAction Stop
+        if ($serviceWmi.ProcessId -and $serviceWmi.ProcessId -ne 0) {
+            $proc = Get-Process -Id $serviceWmi.ProcessId -ErrorAction SilentlyContinue
+            if ($proc) {
+                Write-UpdateLog "Killing process $($proc.Id) ($($proc.ProcessName))"
+                $proc | Stop-Process -Force
+                Start-Sleep -Seconds 3
+            }
+        }
+    }
+    catch {
+        Write-UpdateLog "Could not kill via WMI PID lookup: $_" -Level WARN
+    }
+
+    Get-Process -Name 'navidrome*' -ErrorAction SilentlyContinue | ForEach-Object {
+        Write-UpdateLog "Killing lingering process: $($_.ProcessName) (PID: $($_.Id))" -Level WARN
+        $_ | Stop-Process -Force -ErrorAction SilentlyContinue
+    }
+
+    Start-Sleep -Seconds 2
+
+    $service = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if ($service.Status -eq 'Stopped') {
+        Write-UpdateLog 'Service stopped after forced termination' -Level SUCCESS
+        return $true
+    }
+
+    Write-UpdateLog "CRITICAL: Service is still in state '$($service.Status)' after all stop attempts" -Level ERROR
+    return $false
+}
+
+function Start-NavidromeService {
+    Write-UpdateLog "Starting service '$ServiceName'..."
+
+    $maxRetries = 3
+    for ($attempt = 1; $attempt -le $maxRetries; $attempt++) {
+        try {
+            Start-Service -Name $ServiceName -ErrorAction Stop
+            $svc = Get-Service -Name $ServiceName
+            $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+            Write-UpdateLog 'Service started successfully' -Level SUCCESS
+            return $true
+        }
+        catch {
+            Write-UpdateLog "Start attempt $attempt/$maxRetries failed: $_" -Level WARN
+            if ($attempt -lt $maxRetries) {
+                Start-Sleep -Seconds 5
+            }
+        }
+    }
+
+    Write-UpdateLog 'Failed to start service after all attempts' -Level ERROR
+    return $false
+}
 #endregion Service Management
 
 #region Backup & Rollback
+function New-DatabaseBackup {
+    param(
+        [Parameter(Mandatory)]
+        [string]$BackupDir
+    )
+
+    $dbBackupDir = Join-Path $BackupDir 'db'
+    New-Item -Path $dbBackupDir -ItemType Directory -Force | Out-Null
+
+    Write-UpdateLog "Backing up database to $dbBackupDir..."
+
+    $dbFiles = @('navidrome.db', 'navidrome.db-wal', 'navidrome.db-shm')
+    $copiedCount = 0
+
+    foreach ($file in $dbFiles) {
+        $sourcePath = Join-Path $DataFolder $file
+        if (Test-Path $sourcePath) {
+            try {
+                Copy-Item -Path $sourcePath -Destination $dbBackupDir -Force -ErrorAction Stop
+                $sizeMB = [math]::Round((Get-Item $sourcePath).Length / 1MB, 1)
+                Write-UpdateLog "Backed up $file (${sizeMB}MB)"
+                $copiedCount++
+            }
+            catch {
+                Write-UpdateLog "Failed to backup ${file}: $_" -Level ERROR
+                return $false
+            }
+        }
+    }
+
+    if ($copiedCount -eq 0) {
+        Write-UpdateLog 'No database files found to backup' -Level ERROR
+        return $false
+    }
+
+    Write-UpdateLog "Database backup complete ($copiedCount files)" -Level SUCCESS
+    return $true
+}
+
+function New-InstallationBackup {
+    if (-not (Test-Path $Script:BackupRoot)) {
+        New-Item -Path $Script:BackupRoot -ItemType Directory -Force | Out-Null
+    }
+
+    $installedVersion = Get-InstalledVersion
+    $versionLabel = if ($installedVersion) { $installedVersion } else { 'unknown' }
+    $timestamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+    $backupDir = Join-Path $Script:BackupRoot "${versionLabel}_${timestamp}"
+
+    Write-UpdateLog "Creating backup to $backupDir..."
+
+    if (-not (New-DatabaseBackup -BackupDir $backupDir)) {
+        Write-UpdateLog 'Database backup failed, aborting' -Level ERROR
+        return $null
+    }
+
+    $installBackupDir = Join-Path $backupDir 'install'
+
+    try {
+        $robocopyLog = Join-Path $LogDirectory "robocopy_backup_$timestamp.log"
+        $robocopyArgs = @(
+            $InstallPath
+            $installBackupDir
+            '/MIR'
+            '/R:2'
+            '/W:1'
+            '/NP'
+            '/NDL'
+            '/NFL'
+            "/LOG+:$robocopyLog"
+        )
+
+        $null = & robocopy @robocopyArgs
+        $robocopyExit = $LASTEXITCODE
+
+        if ($robocopyExit -ge 8) {
+            Write-UpdateLog "Robocopy backup failed with exit code $robocopyExit" -Level ERROR
+            return $null
+        }
+
+        $backupSize = (Get-ChildItem $backupDir -Recurse -File | Measure-Object -Property Length -Sum).Sum
+        Write-UpdateLog "Backup complete: $backupDir ($([math]::Round($backupSize / 1MB, 1)) MB)" -Level SUCCESS
+
+        Get-ChildItem -Path $Script:BackupRoot -Directory |
+            Sort-Object CreationTime -Descending |
+            Select-Object -Skip $MaxBackups |
+            ForEach-Object {
+                Write-UpdateLog "Pruning old backup: $($_.Name)"
+                Remove-Item $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+            }
+
+        return $backupDir
+    }
+    catch {
+        Write-UpdateLog "Backup failed: $_" -Level ERROR
+        return $null
+    }
+}
+
+function Restore-FromBackup {
+    param(
+        [Parameter(Mandatory)]
+        [string]$BackupDir
+    )
+
+    Write-UpdateLog "ROLLING BACK from backup: $BackupDir" -Level WARN
+
+    $installBackupDir = Join-Path $BackupDir 'install'
+
+    if (-not (Test-Path $installBackupDir)) {
+        Write-UpdateLog "Install backup directory not found: $installBackupDir" -Level ERROR
+        return $false
+    }
+
+    $null = Stop-NavidromeService
+
+    try {
+        $timestamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+        $robocopyLog = Join-Path $LogDirectory "robocopy_rollback_$timestamp.log"
+        $robocopyArgs = @(
+            $installBackupDir
+            $InstallPath
+            '/MIR'
+            '/R:2'
+            '/W:1'
+            '/NP'
+            '/NDL'
+            '/NFL'
+            "/LOG+:$robocopyLog"
+        )
+
+        $null = & robocopy @robocopyArgs
+        $robocopyExit = $LASTEXITCODE
+
+        if ($robocopyExit -ge 8) {
+            Write-UpdateLog "Robocopy rollback failed with exit code $robocopyExit -- MANUAL INTERVENTION REQUIRED" -Level ERROR
+            return $false
+        }
+
+        Write-UpdateLog 'Files restored from backup' -Level SUCCESS
+
+        if (Start-NavidromeService) {
+            Write-UpdateLog 'Rollback complete, service is running on previous version' -Level SUCCESS
+            return $true
+        }
+        else {
+            Write-UpdateLog 'Rollback restored files but service failed to start -- MANUAL INTERVENTION REQUIRED' -Level ERROR
+            return $false
+        }
+    }
+    catch {
+        Write-UpdateLog "Rollback failed: $_ -- MANUAL INTERVENTION REQUIRED" -Level ERROR
+        return $false
+    }
+}
 #endregion Backup & Rollback
 
 #region Installation
+function Install-NavidromeUpdate {
+    param(
+        [Parameter(Mandatory)]
+        [string]$ZipPath
+    )
+
+    Write-UpdateLog "Installing Navidrome update from $ZipPath..."
+
+    $stagingDir = $null
+
+    try {
+        $stagingDir = Join-Path (Split-Path $ZipPath -Parent) 'navidrome_staging'
+        New-Item -Path $stagingDir -ItemType Directory -Force | Out-Null
+
+        Write-UpdateLog 'Extracting Navidrome ZIP to staging directory...'
+        Expand-Archive -Path $ZipPath -DestinationPath $stagingDir -Force
+
+        $navidromeExe = Get-ChildItem -Path $stagingDir -Filter 'navidrome.exe' -Recurse | Select-Object -First 1
+        if (-not $navidromeExe) {
+            Write-UpdateLog 'Extracted content does not contain navidrome.exe -- ZIP may be corrupt' -Level ERROR
+            return $false
+        }
+
+        Write-UpdateLog "Found navidrome.exe at: $($navidromeExe.FullName)"
+        Copy-Item -Path $navidromeExe.FullName -Destination $InstallPath -Force -ErrorAction Stop
+
+        $installedExe = Join-Path $InstallPath 'navidrome.exe'
+        if (-not (Test-Path $installedExe)) {
+            Write-UpdateLog "Post-install verification failed: navidrome.exe not found in $InstallPath" -Level ERROR
+            return $false
+        }
+
+        Write-UpdateLog 'Navidrome installation completed successfully' -Level SUCCESS
+        return $true
+    }
+    catch {
+        Write-UpdateLog "Navidrome installation failed: $_" -Level ERROR
+        return $false
+    }
+    finally {
+        if ($stagingDir -and (Test-Path $stagingDir)) {
+            Remove-Item $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Install-FFmpegUpdate {
+    param(
+        [Parameter(Mandatory)]
+        [string]$ZipPath
+    )
+
+    Write-UpdateLog "Installing FFmpeg update from $ZipPath..."
+
+    $stagingDir = $null
+
+    try {
+        $stagingDir = Join-Path (Split-Path $ZipPath -Parent) 'ffmpeg_staging'
+        New-Item -Path $stagingDir -ItemType Directory -Force | Out-Null
+
+        Write-UpdateLog 'Extracting FFmpeg ZIP to staging directory...'
+        Expand-Archive -Path $ZipPath -DestinationPath $stagingDir -Force
+
+        $binDir = Join-Path $stagingDir "$($Script:FFmpegZipRootDir)\bin"
+        if (-not (Test-Path $binDir)) {
+            $binDir = Get-ChildItem -Path $stagingDir -Filter 'bin' -Directory -Recurse | Select-Object -First 1
+            if ($binDir) {
+                $binDir = $binDir.FullName
+            }
+        }
+
+        if (-not $binDir -or -not (Test-Path $binDir)) {
+            Write-UpdateLog 'Could not find bin/ directory in extracted FFmpeg archive' -Level ERROR
+            return $false
+        }
+
+        Write-UpdateLog "Found FFmpeg bin directory: $binDir"
+
+        foreach ($binary in @('ffmpeg.exe', 'ffprobe.exe')) {
+            $sourcePath = Join-Path $binDir $binary
+            if (-not (Test-Path $sourcePath)) {
+                Write-UpdateLog "$binary not found in $binDir" -Level ERROR
+                return $false
+            }
+            Copy-Item -Path $sourcePath -Destination $InstallPath -Force -ErrorAction Stop
+            Write-UpdateLog "Copied $binary to $InstallPath"
+        }
+
+        $ffmpegInstalled = (Test-Path (Join-Path $InstallPath 'ffmpeg.exe')) -and
+                           (Test-Path (Join-Path $InstallPath 'ffprobe.exe'))
+        if (-not $ffmpegInstalled) {
+            Write-UpdateLog "Post-install verification failed: FFmpeg binaries not found in $InstallPath" -Level ERROR
+            return $false
+        }
+
+        Write-UpdateLog 'FFmpeg installation completed successfully' -Level SUCCESS
+        return $true
+    }
+    catch {
+        Write-UpdateLog "FFmpeg installation failed: $_" -Level ERROR
+        return $false
+    }
+    finally {
+        if ($stagingDir -and (Test-Path $stagingDir)) {
+            Remove-Item $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
 #endregion Installation
 
 #region Health Check
+function Test-NavidromeHealth {
+    Write-UpdateLog "Performing health check against $HealthCheckUrl (timeout: ${HealthCheckTimeoutSeconds}s)..."
+
+    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $pollInterval = 5
+
+    while ($stopwatch.Elapsed.TotalSeconds -lt $HealthCheckTimeoutSeconds) {
+        try {
+            $response = Invoke-WebRequest -Uri $HealthCheckUrl -UseBasicParsing -TimeoutSec 10 -ErrorAction Stop
+            if ($response.StatusCode -eq 200) {
+                Write-UpdateLog "Health check passed (HTTP 200) after $([math]::Round($stopwatch.Elapsed.TotalSeconds))s" -Level SUCCESS
+                return $true
+            }
+            Write-UpdateLog "Health check returned HTTP $($response.StatusCode), retrying..." -Level WARN
+        }
+        catch {
+            $elapsed = [math]::Round($stopwatch.Elapsed.TotalSeconds)
+            Write-UpdateLog "Health check not ready (${elapsed}s elapsed): $($_.Exception.Message)" -Level WARN
+        }
+
+        Start-Sleep -Seconds $pollInterval
+    }
+
+    $service = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    Write-UpdateLog "Health check FAILED after ${HealthCheckTimeoutSeconds}s. Service status: $($service.Status)" -Level ERROR
+    return $false
+}
 #endregion Health Check
 
 #region Main
