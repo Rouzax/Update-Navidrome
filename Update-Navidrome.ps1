@@ -685,7 +685,7 @@ function Invoke-DownloadWithRetry {
 
     for ($attempt = 1; $attempt -le $MaxRetries; $attempt++) {
         try {
-            Write-UpdateLog "Download attempt $attempt/$MaxRetries: $Url"
+            Write-UpdateLog "Download attempt $attempt/${MaxRetries}: $Url"
             $webRequestParams = @{
                 Uri             = $Url
                 OutFile         = $OutFile
