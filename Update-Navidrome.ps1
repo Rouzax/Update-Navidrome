@@ -1266,25 +1266,26 @@ function Invoke-NavidromeUpdate {
             }
         }
 
-        # Step 8: Backup
-        Write-UpdateLog '-- Creating backup --'
-        $backupDir = New-InstallationBackup
-        if (-not $backupDir) {
-            Write-UpdateLog 'Backup failed, aborting update' -Level ERROR
-            $exitCode = [ExitCode]::PreFlightFailed
-            return [int]$exitCode
-        }
-
-        # Step 9: Stop service
+        # Step 8: Stop service (before backup so the database is quiescent)
         Write-UpdateLog '-- Stopping Navidrome service --'
         if (-not (Stop-NavidromeService)) {
             $exitCode = [ExitCode]::ServiceStopFailed
             return [int]$exitCode
         }
 
-        # Step 10: Wait for file handle release
+        # Step 9: Wait for file handle release
         Write-UpdateLog 'Waiting 3 seconds for file handle release...'
         Start-Sleep -Seconds 3
+
+        # Step 10: Backup (service is stopped, safe to copy database files)
+        Write-UpdateLog '-- Creating backup --'
+        $backupDir = New-InstallationBackup
+        if (-not $backupDir) {
+            Write-UpdateLog 'Backup failed, restarting service and aborting update' -Level ERROR
+            $null = Start-NavidromeService
+            $exitCode = [ExitCode]::PreFlightFailed
+            return [int]$exitCode
+        }
 
         # Step 11: Install Navidrome
         if ($updateNavidrome) {
