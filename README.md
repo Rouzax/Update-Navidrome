@@ -92,6 +92,30 @@ After migration, the update script handles all future updates.
 
 The script checks whether a newer Navidrome release is available on GitHub. If one is found, it downloads and verifies the ZIP, backs up the current installation, stops the service, installs the update, starts the service, and confirms the `/ping` endpoint responds. If anything goes wrong after the service is stopped, the script automatically restores the previous version from the backup.
 
+## Configuration File
+
+Instead of passing parameters on every run, you can place an `Update-Navidrome.json` file next to the script. The script loads it automatically and uses the values as defaults. Command-line parameters always override config file values.
+
+Copy the included sample to get started:
+
+```powershell
+Copy-Item .\Update-Navidrome.sample.json .\Update-Navidrome.json
+```
+
+Then edit `Update-Navidrome.json` with your settings:
+
+```json
+{
+    "PushoverUserKey":  "your-user-key",
+    "PushoverApiToken": "your-api-token",
+    "PushoverDevice":   "your-device"
+}
+```
+
+You only need to include the values you want to change. Any parameter listed in the table below can be set in the config file using the same name (without the `-` prefix).
+
+The config file is ignored by git (via `.gitignore`) since it may contain secrets. Only the sample file is tracked.
+
 ## Parameters
 
 | Parameter | Default | Description |

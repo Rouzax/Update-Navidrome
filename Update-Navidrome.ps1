@@ -98,6 +98,19 @@
     progress output to the console.
 
 .NOTES
+    Configuration File
+    ------------------
+    Place an Update-Navidrome.json file next to this script to set default
+    parameter values. Command-line parameters always override config values.
+
+    Example Update-Navidrome.json:
+
+        {
+            "PushoverUserKey":  "your-user-key",
+            "PushoverApiToken": "your-api-token",
+            "PushoverDevice":   "your-device"
+        }
+
     Running as a Windows Service
     ----------------------------
     To install Navidrome as a Windows service, use NSSM (Non-Sucking Service Manager)
@@ -159,6 +172,32 @@ param (
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+#region Configuration File
+$Script:ConfigPath = Join-Path (Split-Path $MyInvocation.MyCommand.Path -Parent) 'Update-Navidrome.json'
+
+if (Test-Path $Script:ConfigPath) {
+    try {
+        $config = Get-Content $Script:ConfigPath -Raw | ConvertFrom-Json
+        foreach ($prop in $config.PSObject.Properties) {
+            if (-not $PSBoundParameters.ContainsKey($prop.Name)) {
+                $paramMeta = (Get-Command -Name $MyInvocation.MyCommand.Path).Parameters[$prop.Name]
+                if ($paramMeta) {
+                    if ($paramMeta.ParameterType -eq [switch]) {
+                        Set-Variable -Name $prop.Name -Value ([bool]$prop.Value)
+                    }
+                    else {
+                        Set-Variable -Name $prop.Name -Value $prop.Value
+                    }
+                }
+            }
+        }
+    }
+    catch {
+        Write-Warning "Failed to load config file $($Script:ConfigPath): $_"
+    }
+}
+#endregion Configuration File
 
 #region Constants
 $Script:GitHubApiUrl     = 'https://api.github.com/repos/navidrome/navidrome/releases/latest'

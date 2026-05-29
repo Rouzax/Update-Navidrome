@@ -5,6 +5,9 @@ docs/superpowers/
 CLAUDE.md
 .claude/
 
+# Config file (may contain secrets)
+Update-Navidrome.json
+
 # PowerShell
 *.ps1xml
 *.psm1.bak
