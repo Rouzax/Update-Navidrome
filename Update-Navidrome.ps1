@@ -175,6 +175,9 @@ $Script:Notifications = @{
     'Failed'   = @{ Priority = 1;  Sound = 'none'; Ttl = 0 }
 }
 
+$Script:OverriddenByConfig = [System.Collections.Generic.HashSet[string]]::new(
+    [System.StringComparer]::OrdinalIgnoreCase)
+
 $Script:ConfigPath = Join-Path $PSScriptRoot (Join-Path 'Config' 'config.json')
 
 if (Test-Path $Script:ConfigPath) {
@@ -182,9 +185,9 @@ if (Test-Path $Script:ConfigPath) {
         $fileConfig = Get-Content $Script:ConfigPath -Raw | ConvertFrom-Json
 
         if ($fileConfig.Pushover) {
-            if (-not $PSBoundParameters.ContainsKey('PushoverUserKey')  -and $fileConfig.Pushover.UserKey)  { $PushoverUserKey  = $fileConfig.Pushover.UserKey }
-            if (-not $PSBoundParameters.ContainsKey('PushoverApiToken') -and $fileConfig.Pushover.ApiToken) { $PushoverApiToken = $fileConfig.Pushover.ApiToken }
-            if (-not $PSBoundParameters.ContainsKey('PushoverDevice')   -and $fileConfig.Pushover.Device)   { $PushoverDevice   = $fileConfig.Pushover.Device }
+            if (-not $PSBoundParameters.ContainsKey('PushoverUserKey')  -and $fileConfig.Pushover.UserKey)  { $PushoverUserKey  = $fileConfig.Pushover.UserKey;  $null = $Script:OverriddenByConfig.Add('PushoverUserKey') }
+            if (-not $PSBoundParameters.ContainsKey('PushoverApiToken') -and $fileConfig.Pushover.ApiToken) { $PushoverApiToken = $fileConfig.Pushover.ApiToken; $null = $Script:OverriddenByConfig.Add('PushoverApiToken') }
+            if (-not $PSBoundParameters.ContainsKey('PushoverDevice')   -and $fileConfig.Pushover.Device)   { $PushoverDevice   = $fileConfig.Pushover.Device;   $null = $Script:OverriddenByConfig.Add('PushoverDevice') }
 
             if ($fileConfig.Pushover.Notifications) {
                 foreach ($type in @('Success', 'Failed', 'Rollback', 'Info')) {
@@ -200,6 +203,7 @@ if (Test-Path $Script:ConfigPath) {
 
         if (-not $PSBoundParameters.ContainsKey('MaxBackups') -and $null -ne $fileConfig.MaxBackups) {
             $MaxBackups = [int]$fileConfig.MaxBackups
+            $null = $Script:OverriddenByConfig.Add('MaxBackups')
         }
     }
     catch {
@@ -208,6 +212,132 @@ if (Test-Path $Script:ConfigPath) {
 }
 
 #endregion Configuration File
+
+#region Navidrome INI Configuration
+
+function Import-IniFile {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Path
+    )
+
+    if (-not (Test-Path $Path)) {
+        return $null
+    }
+
+    $ini = @{}
+    $currentSection = ''
+
+    foreach ($line in (Get-Content $Path)) {
+        $trimmed = $line.Trim()
+
+        if (-not $trimmed -or $trimmed.StartsWith('#') -or $trimmed.StartsWith(';')) {
+            continue
+        }
+
+        if ($trimmed -match '^\[(.+)\]$') {
+            $currentSection = $Matches[1].Trim()
+            if (-not $ini.ContainsKey($currentSection)) {
+                $ini[$currentSection] = @{}
+            }
+            continue
+        }
+
+        if ($trimmed -match '^([^=]+?)\s*=\s*(.*)$') {
+            $key   = $Matches[1].Trim()
+            $value = $Matches[2].Trim()
+
+            # Strip inline comments after the value (only outside quotes)
+            if (-not (($value.StartsWith("'") -and $value.EndsWith("'")) -or
+                      ($value.StartsWith('"') -and $value.EndsWith('"')))) {
+                $value = ($value -split '\s+[;#]')[0].Trim()
+            }
+
+            # Strip surrounding quotes
+            if (($value.StartsWith("'") -and $value.EndsWith("'")) -or
+                ($value.StartsWith('"') -and $value.EndsWith('"'))) {
+                $value = $value.Substring(1, $value.Length - 2)
+            }
+
+            if (-not $ini.ContainsKey($currentSection)) {
+                $ini[$currentSection] = @{}
+            }
+            $ini[$currentSection][$key] = $value
+        }
+    }
+
+    return $ini
+}
+
+$Script:NavidromeIniPath = $null
+$Script:NavidromeIni     = $null
+$Script:IniFFmpegPath    = $null
+
+$iniCandidates = @(
+    (Join-Path $DataFolder  'navidrome.ini')
+    (Join-Path $InstallPath 'navidrome.ini')
+)
+
+foreach ($candidate in $iniCandidates) {
+    if (Test-Path $candidate) {
+        $Script:NavidromeIniPath = $candidate
+        break
+    }
+}
+
+if ($Script:NavidromeIniPath) {
+    try {
+        $Script:NavidromeIni = Import-IniFile -Path $Script:NavidromeIniPath
+        if ($Script:NavidromeIni) {
+            Write-Verbose "Loaded navidrome.ini from $($Script:NavidromeIniPath)"
+        }
+    }
+    catch {
+        Write-Warning "Failed to parse navidrome.ini at $($Script:NavidromeIniPath): $_"
+    }
+}
+
+if ($Script:NavidromeIni -and $Script:NavidromeIni.ContainsKey('default')) {
+    $iniDefault = $Script:NavidromeIni['default']
+
+    # DataFolder
+    if ($iniDefault.ContainsKey('DataFolder') -and
+        -not $PSBoundParameters.ContainsKey('DataFolder') -and
+        -not $Script:OverriddenByConfig.Contains('DataFolder')) {
+
+        $iniDataFolder = $iniDefault['DataFolder']
+        if ($iniDataFolder -and (Test-Path $iniDataFolder)) {
+            Write-Verbose "Using DataFolder from navidrome.ini: $iniDataFolder"
+            $DataFolder = $iniDataFolder
+        }
+        elseif ($iniDataFolder) {
+            Write-Warning "DataFolder from navidrome.ini does not exist: $iniDataFolder"
+        }
+    }
+
+    # HealthCheckUrl from Port + Address
+    if (-not $PSBoundParameters.ContainsKey('HealthCheckUrl') -and
+        -not $Script:OverriddenByConfig.Contains('HealthCheckUrl')) {
+
+        $iniPort    = if ($iniDefault.ContainsKey('Port'))    { $iniDefault['Port'] }    else { $null }
+        $iniAddress = if ($iniDefault.ContainsKey('Address')) { $iniDefault['Address'] } else { $null }
+
+        if ($iniPort -or $iniAddress) {
+            $healthHost = if ($iniAddress -and $iniAddress -ne '0.0.0.0') { $iniAddress } else { 'localhost' }
+            $healthPort = if ($iniPort) { $iniPort } else { '4533' }
+            $HealthCheckUrl = "http://${healthHost}:${healthPort}/ping"
+            Write-Verbose "Constructed HealthCheckUrl from navidrome.ini: $HealthCheckUrl"
+        }
+    }
+
+    # FFmpegPath (informational, used in pre-flight logging)
+    if ($iniDefault.ContainsKey('FFmpegPath') -and $iniDefault['FFmpegPath']) {
+        $Script:IniFFmpegPath = $iniDefault['FFmpegPath']
+        Write-Verbose "FFmpegPath from navidrome.ini: $($Script:IniFFmpegPath)"
+    }
+}
+
+#endregion Navidrome INI Configuration
 
 #region Constants
 $Script:GitHubApiUrl     = 'https://api.github.com/repos/navidrome/navidrome/releases/latest'
@@ -416,6 +546,21 @@ function Test-PreFlightChecks {
         return $false
     }
     Write-UpdateLog "Data folder verified: $DataFolder"
+
+    if ($Script:NavidromeIniPath) {
+        Write-UpdateLog "Navidrome configuration: $($Script:NavidromeIniPath)"
+        if ($Script:IniFFmpegPath) {
+            if (Test-Path $Script:IniFFmpegPath) {
+                Write-UpdateLog "FFmpegPath from navidrome.ini: $($Script:IniFFmpegPath)"
+            }
+            else {
+                Write-UpdateLog "FFmpegPath from navidrome.ini does not exist: $($Script:IniFFmpegPath)" -Level WARN
+            }
+        }
+    }
+    else {
+        Write-UpdateLog 'No navidrome.ini found (checked DataFolder and InstallPath)'
+    }
 
     $systemDrive = $env:SystemDrive
     $disk = Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID='$systemDrive'" -ErrorAction SilentlyContinue

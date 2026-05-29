@@ -92,6 +92,18 @@ After migration, the update script handles all future updates.
 
 The script checks whether a newer Navidrome release is available on GitHub. If one is found, it downloads and verifies the ZIP, backs up the current installation, stops the service, installs the update, starts the service, and confirms the `/ping` endpoint responds. If anything goes wrong after the service is stopped, the script automatically restores the previous version from the backup.
 
+The script automatically reads your `navidrome.ini` to discover settings like `DataFolder`, `Port`, and `FFmpegPath`. In most cases no parameters are needed at all.
+
+## Automatic Settings Detection
+
+The script looks for `navidrome.ini` in the data folder and install directory. When found, it reads the `[default]` section to auto-detect:
+
+- **DataFolder** -- used for database backup location and lock file
+- **Port** and **Address** -- used to construct the health check URL
+- **FFmpegPath** -- validated during pre-flight checks
+
+These values have the lowest priority. Command-line parameters and `Config\config.json` values always take precedence. If no `navidrome.ini` is found, the script falls back to its parameter defaults.
+
 ## Configuration File
 
 Instead of passing parameters on every run, you can create a `Config\config.json` file next to the script. The script loads it automatically and uses the values as defaults. Command-line parameters always override config values.
