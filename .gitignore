@@ -6,7 +6,7 @@ CLAUDE.md
 .claude/
 
 # Config file (may contain secrets)
-Update-Navidrome.json
+Config/config.json
 
 # PowerShell
 *.ps1xml

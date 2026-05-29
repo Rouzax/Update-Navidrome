@@ -94,27 +94,34 @@ The script checks whether a newer Navidrome release is available on GitHub. If o
 
 ## Configuration File
 
-Instead of passing parameters on every run, you can place an `Update-Navidrome.json` file next to the script. The script loads it automatically and uses the values as defaults. Command-line parameters always override config file values.
+Instead of passing parameters on every run, you can create a `Config\config.json` file next to the script. The script loads it automatically and uses the values as defaults. Command-line parameters always override config values.
 
-Copy the included sample to get started:
+Copy the included example to get started:
 
 ```powershell
-Copy-Item .\Update-Navidrome.sample.json .\Update-Navidrome.json
+Copy-Item .\Config\config.example.json .\Config\config.json
 ```
 
-Then edit `Update-Navidrome.json` with your settings:
+Then edit `Config\config.json` with your settings:
 
 ```json
 {
-    "PushoverUserKey":  "your-user-key",
-    "PushoverApiToken": "your-api-token",
-    "PushoverDevice":   "your-device"
+    "Pushover": {
+        "UserKey": "your-pushover-user-key",
+        "ApiToken": "your-pushover-api-token",
+        "Device": "",
+        "Notifications": {
+            "Success":  { "Priority": 0,  "Sound": "none", "Ttl": 0 },
+            "Failed":   { "Priority": 1,  "Sound": "none", "Ttl": 0 },
+            "Rollback": { "Priority": 1,  "Sound": "none", "Ttl": 0 },
+            "Info":     { "Priority": -1, "Sound": "none", "Ttl": 0 }
+        }
+    },
+    "MaxBackups": 3
 }
 ```
 
-You only need to include the values you want to change. Any parameter listed in the table below can be set in the config file using the same name (without the `-` prefix).
-
-The config file is ignored by git (via `.gitignore`) since it may contain secrets. Only the sample file is tracked.
+Only include settings you want to change. The config file is ignored by git (via `.gitignore`) since it may contain secrets.
 
 ## Parameters
 

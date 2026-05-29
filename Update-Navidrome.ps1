@@ -100,16 +100,9 @@
 .NOTES
     Configuration File
     ------------------
-    Place an Update-Navidrome.json file next to this script to set default
-    parameter values. Command-line parameters always override config values.
-
-    Example Update-Navidrome.json:
-
-        {
-            "PushoverUserKey":  "your-user-key",
-            "PushoverApiToken": "your-api-token",
-            "PushoverDevice":   "your-device"
-        }
+    Create Config\config.json next to this script to set Pushover credentials
+    and notification preferences. Command-line parameters override config values.
+    See Config\config.example.json for the full format.
 
     Running as a Windows Service
     ----------------------------
@@ -174,29 +167,46 @@ $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 #region Configuration File
-$Script:ConfigPath = Join-Path (Split-Path $MyInvocation.MyCommand.Path -Parent) 'Update-Navidrome.json'
+
+$Script:Notifications = @{
+    'Success'  = @{ Priority = 0;  Sound = 'none'; Ttl = 0 }
+    'Info'     = @{ Priority = -1; Sound = 'none'; Ttl = 0 }
+    'Rollback' = @{ Priority = 1;  Sound = 'none'; Ttl = 0 }
+    'Failed'   = @{ Priority = 1;  Sound = 'none'; Ttl = 0 }
+}
+
+$Script:ConfigPath = Join-Path $PSScriptRoot (Join-Path 'Config' 'config.json')
 
 if (Test-Path $Script:ConfigPath) {
     try {
-        $config = Get-Content $Script:ConfigPath -Raw | ConvertFrom-Json
-        foreach ($prop in $config.PSObject.Properties) {
-            if (-not $PSBoundParameters.ContainsKey($prop.Name)) {
-                $paramMeta = (Get-Command -Name $MyInvocation.MyCommand.Path).Parameters[$prop.Name]
-                if ($paramMeta) {
-                    if ($paramMeta.ParameterType -eq [switch]) {
-                        Set-Variable -Name $prop.Name -Value ([bool]$prop.Value)
-                    }
-                    else {
-                        Set-Variable -Name $prop.Name -Value $prop.Value
+        $fileConfig = Get-Content $Script:ConfigPath -Raw | ConvertFrom-Json
+
+        if ($fileConfig.Pushover) {
+            if (-not $PSBoundParameters.ContainsKey('PushoverUserKey')  -and $fileConfig.Pushover.UserKey)  { $PushoverUserKey  = $fileConfig.Pushover.UserKey }
+            if (-not $PSBoundParameters.ContainsKey('PushoverApiToken') -and $fileConfig.Pushover.ApiToken) { $PushoverApiToken = $fileConfig.Pushover.ApiToken }
+            if (-not $PSBoundParameters.ContainsKey('PushoverDevice')   -and $fileConfig.Pushover.Device)   { $PushoverDevice   = $fileConfig.Pushover.Device }
+
+            if ($fileConfig.Pushover.Notifications) {
+                foreach ($type in @('Success', 'Failed', 'Rollback', 'Info')) {
+                    $notif = $fileConfig.Pushover.Notifications.$type
+                    if ($notif) {
+                        if ($null -ne $notif.Priority) { $Script:Notifications[$type].Priority = [int]$notif.Priority }
+                        if ($notif.Sound)              { $Script:Notifications[$type].Sound    = $notif.Sound }
+                        if ($null -ne $notif.Ttl)      { $Script:Notifications[$type].Ttl      = [int]$notif.Ttl }
                     }
                 }
             }
+        }
+
+        if (-not $PSBoundParameters.ContainsKey('MaxBackups') -and $null -ne $fileConfig.MaxBackups) {
+            $MaxBackups = [int]$fileConfig.MaxBackups
         }
     }
     catch {
         Write-Warning "Failed to load config file $($Script:ConfigPath): $_"
     }
 }
+
 #endregion Configuration File
 
 #region Constants
@@ -285,19 +295,7 @@ function Send-PushoverNotification {
         return
     }
 
-    $priorityMap = @{
-        'Success'  = 0
-        'Info'     = -1
-        'Rollback' = 1
-        'Failed'   = 1
-    }
-
-    $soundMap = @{
-        'Success'  = 'none'
-        'Info'     = 'none'
-        'Rollback' = 'none'
-        'Failed'   = 'none'
-    }
+    $notifSettings = $Script:Notifications[$Type]
 
     $body = @{
         token    = $PushoverApiToken
@@ -305,8 +303,12 @@ function Send-PushoverNotification {
         title    = $Title
         message  = $Message
         html     = 1
-        priority = $priorityMap[$Type]
-        sound    = $soundMap[$Type]
+        priority = $notifSettings.Priority
+        sound    = $notifSettings.Sound
+    }
+
+    if ($notifSettings.Ttl -gt 0) {
+        $body['ttl'] = $notifSettings.Ttl
     }
 
     if ($PushoverDevice) {
