@@ -26,6 +26,8 @@ Automatic updater for [Navidrome](https://www.navidrome.org/) on Windows. Design
 
 If you installed Navidrome with the MSI installer, follow these steps to switch to the portable ZIP layout that the update script expects. Your music library and configuration are preserved throughout.
 
+**Prerequisites:** [NSSM](https://nssm.cc/) (Non-Sucking Service Manager) installed and on your PATH or at a known location (e.g., `C:\Tools\nssm\nssm.exe`).
+
 **1. Export your current config.**
 
 Copy `C:\Program Files\Navidrome\navidrome.ini` to `C:\ProgramData\Navidrome\navidrome.ini`.
@@ -50,7 +52,7 @@ Use Add/Remove Programs, or run:
 msiexec /x {ProductCode} /quiet
 ```
 
-This removes the service registration and the files in Program Files but preserves `C:\ProgramData\Navidrome` and your library data.
+This removes the service registration and the files in Program Files but preserves `C:\ProgramData\Navidrome` and your library data. Reboot after uninstalling to clear stale service entries.
 
 **5. Recreate the install directory and place binaries.**
 
@@ -58,19 +60,31 @@ This removes the service registration and the files in Program Files but preserv
 New-Item -Path 'C:\Program Files\Navidrome' -ItemType Directory -Force
 ```
 
-Download the latest Navidrome ZIP from [GitHub](https://github.com/navidrome/navidrome/releases) and the FFmpeg ZIP from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases/tag/latest). Place `navidrome.exe`, `ffmpeg.exe`, and `ffprobe.exe` in `C:\Program Files\Navidrome\`.
+Download the latest Navidrome ZIP from [GitHub](https://github.com/navidrome/navidrome/releases) and extract `navidrome.exe` to `C:\Program Files\Navidrome\`.
 
-**6. Register the service.**
+Download the latest FFmpeg ZIP (`ffmpeg-master-latest-win64-gpl.zip`) from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases/tag/latest) and extract `ffmpeg.exe` and `ffprobe.exe` from the `bin\` folder to `C:\Program Files\Navidrome\`.
+
+**6. Register the service with NSSM.**
 
 ```powershell
-& 'C:\Program Files\Navidrome\navidrome.exe' service install `
-    --configfile 'C:\ProgramData\Navidrome\navidrome.ini'
+nssm install Navidrome 'C:\Program Files\Navidrome\navidrome.exe'
+nssm set Navidrome AppParameters '--configfile "C:\ProgramData\Navidrome\navidrome.ini"'
+nssm set Navidrome AppDirectory 'C:\Program Files\Navidrome'
+nssm set Navidrome Start SERVICE_AUTO_START
+nssm set Navidrome Description 'Navidrome Music Server'
+```
+
+If Navidrome needs access to network shares (UNC paths), configure the service to run under a domain account that has access:
+
+```powershell
+nssm set Navidrome ObjectName 'DOMAIN\username' 'password'
 ```
 
 **7. Start the service and verify.**
 
 ```powershell
 Start-Service -Name Navidrome
+Get-Service Navidrome
 Invoke-WebRequest -Uri 'http://localhost:4533/ping' -UseBasicParsing
 ```
 

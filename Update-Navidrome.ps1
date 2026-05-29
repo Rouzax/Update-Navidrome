@@ -106,12 +106,12 @@
 
     Running as a Windows Service
     ----------------------------
-    To install Navidrome as a Windows service, use NSSM (Non-Sucking Service Manager)
-    or the built-in sc.exe tool. Example with sc.exe:
+    Use NSSM (Non-Sucking Service Manager) to register Navidrome as a service:
 
-        sc.exe create Navidrome binPath= "C:\Program Files\Navidrome\navidrome.exe"
-        sc.exe config Navidrome start= auto
-        sc.exe start Navidrome
+        nssm install Navidrome "C:\Program Files\Navidrome\navidrome.exe"
+        nssm set Navidrome AppParameters '--configfile "C:\ProgramData\Navidrome\navidrome.ini"'
+        nssm set Navidrome AppDirectory "C:\Program Files\Navidrome"
+        nssm set Navidrome Start SERVICE_AUTO_START
 
     Task Scheduler
     --------------
